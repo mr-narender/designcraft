@@ -7,19 +7,26 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod features;
 mod fontdb;
 mod group;
+mod kind;
+#[cfg(target_os = "macos")]
+mod mac_fonts;
+pub mod psname;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod vertical;
 
+pub use features::{FontFeatures, font_features};
 pub use fontdb::{
     DOCUMENT_FONTS_FOLDER, DocumentFonts, FALLBACK_FAMILY, FaceRef, FontDb, FontFace, FontSource, MAX_DOCUMENT_FONT_BYTES, MAX_DOCUMENT_FONT_FILES,
-    MAX_DOCUMENT_FONTS_TOTAL, ScopedFonts, base_style, bundled, system_font_dirs,
+    MAX_DOCUMENT_FONTS_TOTAL, ReloadedFonts, ScopedFonts, base_style, bundled, same_style, sans_by_name, system_font_dirs,
 };
 pub use group::{FamilyInfo, FontGroup, sort_for_menu};
 pub use harfrust::Feature;
 use harfrust::{Direction, Language, ShapeOptions, Tag, UnicodeBuffer};
+pub use kind::{FaceKind, FontClass, FontFormat, classify, panose_distance};
 pub use kurbo::BezPath;
 use skrifa::MetadataProvider;
 use skrifa::instance::Size;
@@ -80,6 +87,16 @@ pub struct ShapedGlyph {
     pub rtl: bool,
 }
 
+/// Line metrics of the font at `index` of `data`, in font units: (units per em, ascent, descent
+/// (negative below the baseline), line gap) — what text layouts such as egui's build lines from.
+/// `None` if the font can't be read.
+pub fn line_metrics(data: &[u8], index: u32) -> Option<(f32, f32, f32, f32)> {
+    use skrifa::MetadataProvider;
+    let f = skrifa::FontRef::from_index(data, index).ok()?;
+    let m = f.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+    Some((f32::from(m.units_per_em.max(1)), m.ascent, m.descent, m.leading))
+}
+
 /// An OpenType feature setting: `"liga"`, `"-kern"`, `"ss01"`.
 pub fn feature(tag: &str) -> Option<Feature> {
     let (on, t) = match tag.strip_prefix('-') {
@@ -104,8 +121,14 @@ fn direction_runs(text: &str) -> Vec<(std::ops::Range<usize>, bool, unicode_scri
     use unicode_script::{Script, UnicodeScript};
     let info = unicode_bidi::BidiInfo::new(text, None);
     let mut runs = Vec::new();
-    let mut script =
-        text.chars().map(|c| c.script()).find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown)).unwrap_or(Script::Common);
+    // Text with no letters of its own script (a tatweel with a vowel mark, as in "( ـُـ )") takes
+    // the script of the block it comes from, so the font's Arabic mark positioning applies.
+    let arabic_block = |c: char| matches!(c, '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}' | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}');
+    let mut script = text
+        .chars()
+        .map(|c| c.script())
+        .find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown))
+        .unwrap_or(if text.chars().any(arabic_block) { Script::Arabic } else { Script::Common });
     let mut start = 0;
     let mut rtl = info.levels.first().is_some_and(|l| l.is_rtl());
     for (i, c) in text.char_indices() {
@@ -181,6 +204,46 @@ pub fn shape_with_context(
     out
 }
 
+/// `features` as a run of `text` in `script` takes them. Contextual alternates are part of how
+/// Arabic joins (connecting strokes, tatweel and letter variants): InDesign keeps them in Arabic
+/// text with Contextual Alternates off, so `calt` off is dropped there, except over a letter with
+/// a kasra and a small meem: there the alternates fuse the letter and both marks into one glyph,
+/// so the marks can't take a colour of their own.
+fn script_features<'f>(features: &'f [Feature], script: unicode_script::Script, text: &str) -> std::borrow::Cow<'f, [Feature]> {
+    use unicode_script::Script;
+    let calt = Tag::new(b"calt");
+    let off = |f: &Feature| f.tag == calt && f.value == 0;
+    if script != Script::Arabic || !features.iter().any(off) {
+        return features.into();
+    }
+    let mut kept: Vec<Feature> = features.iter().filter(|f| !off(f)).copied().collect();
+    let clusters = kasra_meem_clusters(text);
+    for f in features.iter().filter(|f| off(f)) {
+        let over = clusters.iter().filter(|c| (f.start as usize) < c.end && c.start < f.end as usize);
+        kept.extend(over.map(|c| Feature { start: c.start as u32, end: c.end as u32, ..*f }));
+    }
+    kept.into()
+}
+
+/// The bytes of `text` from each letter that has a kasra and then a small low or high meem to the
+/// end of that meem. The shaper numbers a letter and its marks as one cluster, at the letter.
+fn kasra_meem_clusters(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mark = |c: char| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::NSM;
+    let mut letter = 0;
+    let mut kasra = false;
+    let mut clusters = Vec::new();
+    for (i, c) in text.char_indices() {
+        if kasra && matches!(c, '\u{06ED}' | '\u{06E2}') {
+            clusters.push(letter..i + c.len_utf8());
+        }
+        kasra = c == '\u{0650}';
+        if !mark(c) {
+            letter = i;
+        }
+    }
+    clusters
+}
+
 fn shape_dir(
     face: &FontFace,
     text: &str,
@@ -191,6 +254,8 @@ fn shape_dir(
     context: ShapeContext<'_>,
 ) -> Vec<ShapedGlyph> {
     let mut out = Vec::with_capacity(text.len());
+    let features = script_features(features, script, text);
+    let features = &features[..];
     let shaped = face.hb().map(|hb| {
         let shaper = face.shaper.shaper(&hb).instance(face.instance.as_ref()).build();
         let mut buf = UnicodeBuffer::new();
@@ -319,6 +384,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arabic_keeps_contextual_alternates() {
+        use unicode_script::Script;
+        let off = feature("-calt").unwrap();
+        let liga = feature("-liga").unwrap();
+        let tags = |s: Script| script_features(&[off, liga], s, "").iter().map(|f| (f.tag, f.value)).collect::<Vec<_>>();
+        assert_eq!(tags(Script::Arabic), vec![(liga.tag, 0)]);
+        assert_eq!(tags(Script::Latin), vec![(off.tag, 0), (liga.tag, 0)]);
+    }
+
+    #[test]
+    fn calt_stays_off_over_a_kasra_with_a_small_low_meem() {
+        use unicode_script::Script;
+        let off = feature("-calt").unwrap();
+        let kept = |text: &str, f: Feature| script_features(&[f], Script::Arabic, text).iter().any(|f| f.tag == off.tag && f.value == 0);
+        // Noon, kasra, small low meem (U+06ED) or small high meem (U+06E2).
+        assert!(kept("\u{0646}\u{0650}\u{06ED}", off));
+        assert!(kept("\u{0646}\u{0650}\u{06E2}", off));
+        assert!(!kept("\u{0646}\u{0650}", off));
+        // Off over that letter and its marks only (here with a shadda too): its neighbours keep
+        // their alternates.
+        let text = "\u{0628}\u{0646}\u{0651}\u{0650}\u{06ED}\u{0628}";
+        let ranges: Vec<_> = script_features(&[off], Script::Arabic, text).iter().map(|f| f.start as usize..f.end as usize).collect();
+        let (noon, next) = (text.find('\u{0646}').unwrap(), text.rfind('\u{0628}').unwrap());
+        assert!(!ranges.is_empty() && ranges.iter().all(|r| r.contains(&noon) && !r.contains(&0) && !r.contains(&next)), "{ranges:?}");
+        // Switched off over the kasra alone: the meem after it is styled apart.
+        assert!(kept("\u{0646}\u{0650}\u{06ED}", Feature { start: 2, end: 4, ..off }));
+        assert!(!kept("\u{0646}\u{0650}\u{0646}\u{06ED}", Feature { start: 2, end: 4, ..off }));
+    }
+
+    #[test]
+    fn a_tatweel_with_a_mark_is_an_arabic_run() {
+        use unicode_script::Script;
+        // Tatweel is Common and the damma Inherited: no letter gives the run a script.
+        for text in ["\u{0640}\u{064F}", "( \u{0640}\u{064F}\u{0640} )"] {
+            let runs = direction_runs(text);
+            assert!(runs.iter().any(|r| r.2 == Script::Arabic), "{text:?}: {runs:?}");
+        }
+        assert!(direction_runs("( - )").iter().all(|r| r.2 == Script::Common));
+    }
+
+    #[test]
     fn arabic_script_runs_do_not_inherit_the_hebrew_shaper() {
         use unicode_script::Script;
         let text = "אב بب";
@@ -345,6 +451,22 @@ mod tests {
         for s in ["Regular", "Italic", "Bold", "Semibold"] {
             assert!(styles.iter().any(|x| x == s), "{s} in {styles:?}");
         }
+    }
+
+    #[test]
+    fn style_linking_finds_bold_and_italic_in_the_family() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let link = |cur: &str, bold: Option<bool>, italic: Option<bool>| db.linked_style("Source Serif 4", cur, bold, italic);
+        assert_eq!(link("Regular", Some(true), None).as_deref(), Some("Bold"));
+        assert_eq!(link("Italic", Some(true), None).as_deref(), Some("Bold Italic"), "keeps the italic");
+        assert_eq!(link("Bold", None, Some(true)).as_deref(), Some("Bold Italic"), "keeps the weight");
+        assert_eq!(link("Bold Italic", Some(false), None).as_deref(), Some("Italic"));
+        assert_eq!(link("Bold Italic", None, Some(false)).as_deref(), Some("Bold"));
+        assert_eq!(link("Semibold", Some(false), None).as_deref(), Some("Regular"));
+        assert_eq!(db.traits_of("Source Serif 4", "Bold Italic"), (700.0, true));
+        // Source Sans 3 is bundled without a bold italic.
+        assert_eq!(db.linked_style("Source Sans 3", "Italic", Some(true), None), None);
+        assert_eq!(db.linked_style("No Such Family", "Regular", Some(true), None), None);
     }
 
     #[test]
@@ -421,6 +543,12 @@ mod tests {
         let custom = db.face(&fam, &format!("{} {{wght:{mid}}}", light.style));
         assert!(custom.is_variable() && custom.coords.iter().any(|(t, v)| t == b"wght" && *v == mid));
         assert!(!db.styles(&fam).iter().any(|s| s.contains('{')), "instances aren't listed");
+        // Settings for axes the font hasn't got are dropped, however many a style string names.
+        let bogus: Vec<String> = (0..20_000).map(|i| format!("q{:03}:1", i % 1000)).collect();
+        let t = std::time::Instant::now();
+        let odd = db.face(&fam, &format!("{} {{wght:{mid},{}}}", light.style, bogus.join(",")));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(odd.coords.len(), custom.coords.len(), "only the font's own axes are kept");
         let static_face = db.face(DEFAULT_FAMILY, "Regular {wght:700}");
         assert_eq!(static_face.style, "Regular", "static fonts ignore axis settings");
     }
@@ -435,6 +563,33 @@ mod tests {
         assert!(db.has_family(&format!("{DEFAULT_FAMILY} (T1)")));
         assert!(!db.has_family(&format!("{DEFAULT_FAMILY} (Bold)")));
         assert!(!db.has_family("DC Test Suffix"));
+    }
+
+    /// IDML files from InDesign can name a family with its `$ID/` prefix (`$ID/Arial`).
+    #[test]
+    fn an_indesign_id_prefix_names_the_plain_family() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        let prefixed = format!("$ID/{DEFAULT_FAMILY}");
+        assert_eq!(db.face(&prefixed, "Bold").family, DEFAULT_FAMILY);
+        assert!(db.has_family(&prefixed));
+        assert_eq!(db.styles(&prefixed), db.styles(DEFAULT_FAMILY));
+        assert!(db.has_family(&format!("$ID/{DEFAULT_FAMILY} (OTF)")));
+        assert!(!db.has_family("$ID/"));
+        assert!(!db.has_family("$ID/DC No Such Family"));
+    }
+
+    #[test]
+    fn a_family_name_keeps_its_spaces_and_falls_back_to_the_trimmed_name() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.set_system_fallback(false);
+        db.add_font(testing::font_with("DC Test Space ", &['a']).unwrap());
+        db.add_font(testing::font_with("DC Test Space", &['a']).unwrap());
+        assert_eq!(db.face("DC Test Space ", "Regular").family, "DC Test Space ");
+        assert_eq!(db.face("DC Test Space", "Regular").family, "DC Test Space");
+        assert_eq!(db.face(&format!(" {DEFAULT_FAMILY}\n"), "Regular").family, DEFAULT_FAMILY);
+        assert!(db.has_family(&format!("{DEFAULT_FAMILY} ")));
+        assert_eq!(db.styles(&format!("{DEFAULT_FAMILY} ")), db.styles(DEFAULT_FAMILY));
     }
 
     #[test]
@@ -540,5 +695,83 @@ mod tests {
                 assert!(db.fallback_for('語', latin.id(), language).is_none(), "no bundled Japanese font: {language:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    #[test]
+    fn localized_family_and_style_names_resolve_without_false_missing_status() {
+        let bytes = testing::font_with("Alias Face", &['A']).unwrap();
+        let bytes = testing::with_names(
+            &bytes,
+            &[(3, 1, 0x409, 1, "Alias Face"), (3, 1, 0x804, 1, "别名字体"), (3, 1, 0x409, 2, "Regular"), (3, 1, 0x804, 2, "常规")],
+        )
+        .unwrap();
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.add_font(bytes);
+        let scope = db.scoped(0);
+        assert!(scope.has_family("别名字体"));
+        assert_eq!(scope.face("别名字体", "常规").family, "Alias Face");
+        assert!(scope.has_style("别名字体", "常规"));
+        assert!(!scope.has_style("别名字体", "Unreal Style"));
+        assert_eq!(scope.styles("别名字体"), ["Regular"]);
+    }
+
+    #[test]
+    fn a_style_name_beats_another_face_s_legacy_subfamily() {
+        // Static families often name each weight's legacy (RIBBI) family "Legacy Sans Black" with
+        // subfamily "Regular": that alias must not shadow the face actually styled Regular.
+        let face =
+            |records: &[(u16, u16, u16, u16, &str)]| testing::with_names(&testing::font_with("Legacy Sans", &['A']).unwrap(), records).unwrap();
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.add_font(face(&[
+            (3, 1, 0x409, 1, "Legacy Sans Black"),
+            (3, 1, 0x409, 2, "Regular"),
+            (3, 1, 0x409, 16, "Legacy Sans"),
+            (3, 1, 0x409, 17, "Black"),
+        ]));
+        db.add_font(face(&[(3, 1, 0x409, 1, "Legacy Sans"), (3, 1, 0x409, 2, "Regular")]));
+        let scope = db.scoped(0);
+        assert_eq!(scope.face("Legacy Sans", "Regular").style, "Regular");
+        assert_eq!(scope.face("Legacy Sans", "Black").style, "Black");
+    }
+
+    #[test]
+    fn known_substitution_preserves_missing_original_status() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.add_font(testing::font_with("Carlito", &['A']).unwrap());
+        let scope = db.scoped(0);
+        assert_eq!(scope.substitute_family("Calibri"), "Carlito");
+        assert!(scope.canonical_family("An Unavailable Original Family").is_none());
+        assert_eq!(scope.face("An Unavailable Original Family", "Regular").family, FALLBACK_FAMILY);
+    }
+}
+
+#[cfg(test)]
+mod coverage_recommendation_tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_fonts_do_not_satisfy_glyph_coverage() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.add_font(testing::font_with(".LastResort", &['\u{10fffd}']).unwrap());
+        let face = db.face(".LastResort", "Regular");
+        assert!(face.is_placeholder());
+        assert!(!face.covers('\u{10fffd}'));
+        assert!(db.fallback_for('\u{10fffd}', u32::MAX, None).is_none());
+    }
+
+    #[test]
+    fn arabic_replacement_also_covers_surrounding_punctuation() {
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.add_font(testing::font_with("Geeza Pro", &['ع']).unwrap());
+        db.add_font(testing::font_with("Al Bayan", &['ع', '“']).unwrap());
+        let scope = db.scoped(0);
+        assert_eq!(scope.face("Traditional Arabic", "Regular").family, "Geeza Pro");
+        assert_eq!(scope.replacement_face("Traditional Arabic", "Regular", &['ع', '“']).family, "Al Bayan");
+        assert!(!scope.has_family("Traditional Arabic"));
     }
 }
