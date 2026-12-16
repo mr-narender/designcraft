@@ -101,7 +101,10 @@ pub use services::{
     WindowFrameFn, WriteFn,
 };
 pub(crate) use state::second_window_viewport;
-pub use state::{CanvasCache, HiddenPanels, ImportRequest, ImportedFile, PdfExportSettings, Perf, SavedWorkspace, ScreenMode, Shown, UiState, View};
+pub use state::{
+    CanvasCache, HiddenPanels, ImportRequest, ImportedFile, PdfExportSettings, Perf, SavedWorkspace, ScreenMode, Shown, UiState, View,
+    next_import_batch,
+};
 
 /// The bounded admission policy for `ui.screenshot` captures.
 pub(crate) const SCREENSHOT_MAX_REQUESTS: usize = 4;
@@ -451,7 +454,8 @@ pub fn rtl_features(app: &DesignApp) -> bool {
 
 /// Whether a right-to-left control is shown: under [`rtl_features`], or when what it sets is
 /// already right to left (a right-to-left bound document, table or paragraph), so the preference
-/// never hides a setting the document uses.
+/// never hides a setting the document uses. Paragraph direction also shows for a paragraph that
+/// holds right-to-left text, where someone typing Arabic or Hebrew looks for it.
 pub fn show_rtl_control(app: &DesignApp, already_right_to_left: bool) -> bool {
     already_right_to_left || rtl_features(app)
 }
