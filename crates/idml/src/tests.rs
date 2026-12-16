@@ -1980,7 +1980,7 @@ fn round_trips_page_item_and_text_hyperlinks() {
         ("Plate", S::Text { story: sid, start: at, end: at + "the plate".len() }, D::Page(1)),
     ] {
         let id = d.alloc();
-        d.hyperlinks.push(Hyperlink { id, name: name.into(), source, dest });
+        d.hyperlinks.push(Hyperlink { id, name: name.into(), source, dest, visible: false });
     }
     d.check().unwrap();
 
@@ -2019,6 +2019,29 @@ fn round_trips_page_item_and_text_hyperlinks() {
     assert!(repeated.is_empty(), "no Self is written twice, but these are: {repeated:?}");
     assert_eq!(text.matches("<HyperlinkPageItemSource").count(), 3, "one per link on the frame: {text}");
     assert_eq!(text.matches("<HyperlinkPageDestination").count(), 1, "one for the page, not one per link to it: {text}");
+
+    // `Visible="true"` has InDesign draw a box round the link, and none of these links asked for one.
+    let tags: Vec<&str> = text.split("<Hyperlink ").skip(1).filter_map(|t| t.split('>').next()).collect();
+    assert!(!tags.is_empty() && tags.iter().all(|t| t.contains(r#"Visible="false""#)), "{tags:?}");
+}
+
+/// `Visible="true"` has InDesign draw a box round a link. A file's own choice is kept, and a
+/// link that never asked for the box does not get one.
+#[test]
+fn hyperlink_visibility_survives_the_round_trip() {
+    use designcraft_doc::{Hyperlink, HyperlinkDest as D, HyperlinkSource as S};
+    let mut d = Document::new(&NewDocument::default());
+    let photo = designcraft_doc::ItemId(d.alloc());
+    let frame = designcraft_doc::Item::new(photo, d.default_layer(), Shape::Rectangle, shapes::rectangle(Rect::new(40.0, 40.0, 200.0, 120.0)));
+    d.insert_item(SpreadRef::Doc(0), frame, None).unwrap();
+    for (name, visible) in [("Boxed", true), ("Plain", false)] {
+        let id = d.alloc();
+        d.hyperlinks.push(Hyperlink { id, name: name.into(), source: S::Item { id: photo }, dest: D::Url("https://example.com".into()), visible });
+    }
+    let back = import_idml(&export_idml(&d)).unwrap();
+    let mut got: Vec<(&str, bool)> = back.hyperlinks.iter().map(|h| (h.name.as_str(), h.visible)).collect();
+    got.sort_unstable();
+    assert_eq!(got, [("Boxed", true), ("Plain", false)]);
 }
 
 /// A link to an anchor whose text has been deleted names no element, so writing it put a
@@ -2040,7 +2063,7 @@ fn a_link_to_an_anchor_the_document_no_longer_has_is_not_written() {
     // An anchor id the document has never had, alongside a link that is fine.
     for (name, dest) in [("Dangling", D::Anchor(999_999)), ("Fine", D::Page(1))] {
         let id = d.alloc();
-        d.hyperlinks.push(Hyperlink { id, name: name.into(), source: S::Item { id: photo }, dest });
+        d.hyperlinks.push(Hyperlink { id, name: name.into(), source: S::Item { id: photo }, dest, visible: false });
     }
     assert!(d.find_anchor(999_999).is_none(), "the document really has no such anchor");
     d.check().unwrap();
@@ -2077,6 +2100,7 @@ fn a_hyperlink_across_a_paragraph_is_written_as_one_source_per_paragraph() {
         name: "Across".into(),
         source: S::Text { story: sid, start, end },
         dest: D::Url("https://example.com/".into()),
+        visible: false,
     });
     d.check().unwrap();
 
@@ -6697,12 +6721,40 @@ const TOC_STORY: &str = r#"<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeIn
 #[test]
 fn toc_style_entries_read_id_prefixed_separators_and_styles() {
     let d = import_idml(&fixture_with_table_styles(TOC_STYLES, TOC_STORY)).unwrap();
-    let toc = d.toc.as_ref().expect("the story's TOC style is imported");
+    let toc = d.tocs.first().expect("the story's TOC style is imported");
     let entry = toc.entries.iter().find(|e| e.style == "Heading 1").unwrap();
     assert_eq!(entry.separator.as_deref(), Some("\u{E006}"), "right-indent tabs must not become ordinary tab stops");
     assert_eq!(entry.entry_style.as_deref(), Some("TOC/TOC body text"));
     assert_eq!(entry.page_number_style.as_deref(), Some("TOC Page Number"));
     assert_eq!(toc.title_style.as_deref(), Some("TOC/TOC Header"));
+}
+
+/// Older exports wrote the one table's own TOC style as `TOCStyle/Table of Contents`, unlabelled: it
+/// stays the table's settings, not a saved style.
+#[test]
+fn toc_style_of_older_exports_is_not_a_saved_style() {
+    let styles = TOC_STYLES
+        .replace("TOCStyle/$ID/DefaultTOCStyleName", "TOCStyle/Table of Contents")
+        .replace(r#"Name="$ID/DefaultTOCStyleName""#, r#"Name="Table of Contents""#);
+    let story = TOC_STORY.replace("TOCStyle/$ID/DefaultTOCStyleName", "TOCStyle/Table of Contents");
+    let d = import_idml(&fixture_with_table_styles(&styles, &story)).unwrap();
+    assert!(d.toc_styles.is_empty());
+    assert_eq!(d.tocs.iter().map(|t| t.style.as_deref()).collect::<Vec<_>>(), [None]);
+}
+
+/// A TOC style another program saved under the name "Table of Contents" has the id older exports
+/// used, but with the default style beside it it is a saved style the table was made from.
+#[test]
+fn toc_style_named_table_of_contents_beside_the_default_is_a_saved_style() {
+    let own = TOC_STYLES
+        .replace("TOCStyle/$ID/DefaultTOCStyleName", "TOCStyle/Table of Contents")
+        .replace(r#"Name="$ID/DefaultTOCStyleName""#, r#"Name="Table of Contents""#);
+    let own = own.split_once("<TOCStyle ").unwrap().1.replace("</idPkg:Styles>", "");
+    let styles = TOC_STYLES.replace("</idPkg:Styles>", &format!("<TOCStyle {own}</idPkg:Styles>"));
+    let story = TOC_STORY.replace("TOCStyle/$ID/DefaultTOCStyleName", "TOCStyle/Table of Contents");
+    let d = import_idml(&fixture_with_table_styles(&styles, &story)).unwrap();
+    assert_eq!(d.toc_styles.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Table of Contents"]);
+    assert_eq!(d.tocs.iter().map(|t| t.style.as_deref()).collect::<Vec<_>>(), [Some("Table of Contents")]);
 }
 
 #[test]
@@ -6724,7 +6776,7 @@ fn toc_style_entries_fall_back_on_malformed_and_unsupported_values() {
         .replace(r#"TitleStyle="ParagraphStyle/TOC%3aTOC Header""#, r#"TitleStyle="ParagraphStyle/Missing""#);
     let d = import_idml(&fixture_with_table_styles(&styles, TOC_STORY)).unwrap();
     d.check().unwrap();
-    let toc = d.toc.as_ref().expect("the TOC style is still imported");
+    let toc = d.tocs.first().expect("the TOC style is still imported");
     assert_eq!(toc.title_style, None, "a title style the document lacks is dropped");
     assert_eq!(toc.entries.len(), 3, "an entry without a style name is skipped: {:?}", toc.entries);
     let e1 = &toc.entries[0];
@@ -6760,7 +6812,7 @@ fn toc_style_references_in_indented_properties_resolve() {
     <",
         );
     let d = import_idml(&fixture_with_table_styles(&styles, TOC_STORY)).unwrap();
-    let entry = d.toc.as_ref().unwrap().entries.iter().find(|e| e.style == "Heading 1").unwrap();
+    let entry = d.tocs[0].entries.iter().find(|e| e.style == "Heading 1").unwrap();
     assert_eq!(entry.entry_style.as_deref(), Some("TOC/TOC body text"));
     assert_eq!(entry.page_number_style.as_deref(), Some("TOC Page Number"));
 }
@@ -7232,4 +7284,11 @@ fn anchored_text_frames_with_unknown_stories_import_with_empty_ones() {
         assert!(shown.text.is_empty(), "{attrs}");
         assert_eq!(shown.frames, vec![frame.id], "{attrs}");
     }
+}
+
+#[test]
+fn hyperlink_visible_accepts_both_spellings_of_true() {
+    use crate::import::xsd_true;
+    assert!(xsd_true(Some("true")) && xsd_true(Some("1")) && xsd_true(Some(" 1 ")) && xsd_true(Some("true\n")));
+    assert!(!xsd_true(Some("false")) && !xsd_true(Some("0")) && !xsd_true(None));
 }
