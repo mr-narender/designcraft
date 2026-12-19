@@ -1,6 +1,7 @@
 //! Printer's marks drawn in the slug area: crop marks at the trim corners, bleed marks at the bleed
 //! corners, and a page-information line. All marks use `[Registration]` (every plate).
 
+use craft_pdf::write::backend as krilla;
 use designcraft_geom::{BezPath, Point};
 use krilla::num::NormalizedF32;
 use krilla::paint::{LineCap, LineJoin, Stroke};
@@ -45,7 +46,7 @@ impl Exporter<'_> {
         if let Some(p) = to_path(&bp) {
             s.set_fill(None);
             s.set_stroke(Some(Stroke {
-                paint: registration(1.0, self.rgb_only).into(),
+                paint: registration(1.0, self.color_out()).into(),
                 width: m.weight.max(0.05) as f32,
                 miter_limit: 4.0,
                 line_cap: LineCap::Butt,
@@ -62,7 +63,7 @@ impl Exporter<'_> {
                 info.push_str(&format!("    {:04}-{:02}-{:02} {:02}:{:02} UTC", c.0, c.1, c.2, c.3, c.4));
             }
             let at = (t.x0 + start + 6.0, t.y1 + start + 10.0);
-            self.plain_text(s, &info, at, 6.0, registration(1.0, self.rgb_only));
+            self.plain_text(s, &info, at, 6.0, registration(1.0, self.color_out()));
         }
     }
 }
