@@ -1,5 +1,8 @@
 //! An in-process engine session that answers the engine-level control-channel methods itself.
 
+use std::sync::Arc;
+
+use designcraft_engine::file_access::{self, AutomationRoots};
 use designcraft_engine::{Session, ViewInfo};
 use designcraft_geom::Point;
 use designcraft_render::{RenderOptions, Renderer};
@@ -12,6 +15,10 @@ use crate::backend::Backend;
 pub struct Headless {
     pub session: Session,
     pub renderer: Renderer,
+    roots: Option<Arc<AutomationRoots>>,
+    /// Plain `designcraft-cli mcp` went headless: a tool that needs the window says there is none
+    /// here rather than how to start one by hand.
+    no_window: bool,
 }
 
 impl Default for Headless {
@@ -21,8 +28,12 @@ impl Default for Headless {
 }
 
 /// Hint appended to errors for methods that need a window.
-pub(crate) const NEEDS_APP: &str = "it needs the desktop app: start `designcraft --control 7979` and run the MCP server \
-with `designcraft-cli mcp --connect 7979`";
+pub(crate) const NEEDS_APP: &str = "it needs the open DesignCraft window: open DesignCraft and turn on the ArtCraft \
+Launcher's Settings › AI agents switch, then run plain `designcraft-cli mcp`";
+
+/// The same for plain `mcp`'s headless session, which looked for the window and found none.
+pub(crate) const NO_WINDOW: &str = "this session has no DesignCraft window: open DesignCraft and turn on the ArtCraft \
+Launcher's Settings › AI agents switch, or start `designcraft-cli mcp --when-closed launch`";
 
 const VIEW: ViewInfo = ViewInfo::at_zoom(1.0);
 
@@ -82,7 +93,25 @@ fn mods_from(p: &Value) -> Mods {
 impl Headless {
     /// A session with no document (the first `file.new` / `file.open` creates one).
     pub fn new() -> Self {
-        Self { session: Session::new(), renderer: Renderer::new() }
+        Self { session: Session::new(), renderer: Renderer::new(), roots: None, no_window: false }
+    }
+
+    /// Plain `mcp`'s headless session: the window's tools say this session has none.
+    pub fn without_window(mut self) -> Self {
+        self.no_window = true;
+        self
+    }
+
+    /// What a method that needs the window answers here.
+    pub(crate) fn needs_app(&self) -> &'static str {
+        if self.no_window { NO_WINDOW } else { NEEDS_APP }
+    }
+
+    /// Confine every file the session's commands read and write to `roots`
+    /// (`designcraft-cli mcp --automation-read-root … --automation-write-root …`).
+    pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
+        self.roots = roots;
+        self
     }
 
     /// A session with a fresh default (Letter) document, ready to lay out.
@@ -95,9 +124,15 @@ impl Headless {
     }
 
     fn exec(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        // A key the command's description doesn't name is an error, not a default (#776).
+        designcraft_engine::check_params(id, params).map_err(|e| e.to_string())?;
         let r = self.session.execute(id, params).map_err(|e| {
             let ui_only = ["app.", "view.", "window."].iter().any(|p| id.starts_with(p));
-            if ui_only && designcraft_engine::find_command(id).is_none() { format!("`{id}` is a UI command; {NEEDS_APP}") } else { e.to_string() }
+            if ui_only && designcraft_engine::find_command(id).is_none() {
+                format!("`{id}` is a UI command; {}", self.needs_app())
+            } else {
+                e.to_string()
+            }
         });
         // Requests for a UI (file pickers, dialogs) have nobody to serve them here.
         self.session.ui_requests.clear();
@@ -118,12 +153,13 @@ impl Headless {
             let kind = s(e, "kind").unwrap_or("");
             let kind = pointer_kind(kind).ok_or_else(|| format!("unknown pointer kind `{kind}` (down|drag|up|move|doubleclick)"))?;
             if s(e, "space") == Some("screen") {
-                return Err(format!("screen-space pointer events: {NEEDS_APP}. Use spread coordinates instead"));
+                return Err(format!("screen-space pointer events: {}. Use spread coordinates instead", self.needs_app()));
             }
             let x = e.get("x").and_then(Value::as_f64).ok_or("pointer event needs numeric `x`")?;
             let y = e.get("y").and_then(Value::as_f64).ok_or("pointer event needs numeric `y`")?;
             let mods = e.get("mods").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or(base);
-            self.session.pointer(&PointerEvent { kind, pos: Point::new(x, y), mods }, VIEW).map_err(|e| e.to_string())?;
+            let clicks = e.get("clicks").and_then(Value::as_u64).map_or(1, |n| n.clamp(1, 255) as u8);
+            self.session.pointer(&PointerEvent { kind, pos: Point::new(x, y), mods, clicks }, VIEW).map_err(|e| e.to_string())?;
         }
         let requests: Vec<Value> = self.session.ui_requests.drain(..).map(|r| serde_json::to_value(r).unwrap_or_default()).collect();
         Ok(json!({"selection": self.selection(), "tool": self.session.tool_id(), "requests": requests}))
@@ -189,6 +225,32 @@ impl Headless {
         Ok(json!({"inserted": t.chars().count()}))
     }
 
+    /// `ui.ime {preedit?, active?: [start, end], commit?}`: input method events at the Type tool's
+    /// caret, as the app's `ui.ime` sends them: marked text shows in place with nothing recorded,
+    /// the committed text is typed as one `text.insert`, an empty `preedit` cancels.
+    fn ime(&mut self, p: &Value) -> Result<Value, String> {
+        let caret = self.session.active().is_some_and(|st| st.selection.text.is_some_and(|t| st.doc.text_story(t.story, t.cell).is_some()));
+        if !caret || !self.session.wants_text() {
+            return Err("no text caret for the input method: click into a text frame with the type tool first (pointer with tool \"type\")".into());
+        }
+        let n = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+        let r = (|| {
+            if let Some(text) = s(p, "preedit") {
+                let active = p.get("active").and_then(Value::as_array).and_then(|a| Some(n(a.first()?)?..n(a.get(1)?)?));
+                self.session.tool_preedit(text, active, VIEW)?;
+            }
+            match s(p, "commit") {
+                // A bare line break confirms the marked text, as Enter does in some IMEs.
+                Some("\n" | "\r") => self.session.end_composition(),
+                Some(text) => self.session.tool_ime_commit(text, VIEW),
+                None => Ok(()),
+            }
+        })();
+        self.session.ui_requests.clear();
+        r.map_err(|e| e.to_string())?;
+        Ok(json!({"composing": self.session.tool_composing(), "selection": self.selection()}))
+    }
+
     fn render(&mut self, p: &Value) -> Result<Value, String> {
         let st = self.session.active().ok_or("no document open")?;
         let page = page_index(p, st.doc.page_count())?;
@@ -201,7 +263,7 @@ impl Headless {
         let png = img.to_png();
         match s(p, "path") {
             Some(path) => {
-                designcraft_engine::atomic::write_atomic(std::path::Path::new(path), &png).map_err(|e| format!("write {path}: {e}"))?;
+                designcraft_engine::io::write_file(path, &png)?;
                 Ok(json!({"path": path, "width": img.width, "height": img.height}))
             }
             None => Ok(json!({"width": img.width, "height": img.height, "pngBase64": designcraft_engine::cmd::base64_encode(&png)})),
@@ -219,15 +281,37 @@ impl Headless {
             .renderer
             .render_page(&st.doc, &self.session.cache, page, scale, false, &RenderOptions { printing_only: true, ..Default::default() })
             .ok_or_else(|| format!("no page {page}"))?;
-        let lower = path.to_ascii_lowercase();
-        let bytes = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { img.to_jpeg(90) } else { img.to_png() };
-        designcraft_engine::atomic::write_atomic(std::path::Path::new(path), &bytes).map_err(|e| format!("write {path}: {e}"))?;
+        let jpeg = craft_file_formats::detect(path, &[]) == Some(craft_file_formats::Format::Jpeg);
+        let bytes = if jpeg { img.to_jpeg(90) } else { img.to_png() };
+        designcraft_engine::io::write_file(path, &bytes)?;
         Ok(json!({"path": path, "width": img.width, "height": img.height}))
     }
 }
 
 impl Backend for Headless {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let roots = self.roots.clone();
+        file_access::confine(roots.as_ref(), || self.answer(method, params))
+    }
+
+    fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        file_access::confine(self.roots.as_ref(), || designcraft_engine::io::write_file(path, bytes))
+    }
+
+    fn has_ui(&self) -> bool {
+        false
+    }
+
+    fn describe(&self) -> String {
+        match &self.roots {
+            Some(roots) => format!("headless (in-process engine, no window; files: {})", roots.describe()),
+            None => "headless (in-process engine, no window)".into(),
+        }
+    }
+}
+
+impl Headless {
+    fn answer(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let p = &params;
         match method {
             "engine.execute" | "ui.menu.invoke" | "command" => {
@@ -245,22 +329,20 @@ impl Backend for Headless {
             "ui.pointer" => self.pointer(p),
             "ui.key" => self.key(p),
             "ui.text" => self.text(p),
+            "ui.ime" => self.ime(p),
             "ui.render" => self.render(p),
-            "app.open" => self.exec("file.open", &json!({"path": s(p, "path")})),
+            // A book file opens as a book, as File › Open does in the app.
+            "app.open" => match s(p, "path") {
+                Some(path) if designcraft_engine::cmd::book::is_book_file(path) => self.exec("book.open", &json!({"path": path})),
+                path => self.exec("file.open", &json!({"path": path})),
+            },
             "app.save" => self.exec("file.save", &json!({"path": s(p, "path")})),
             "app.export" => self.export(p),
             "app.quit" => Ok(Value::Null),
-            m if m.starts_with("ui.") => Err(format!("`{m}` is not available headless; {NEEDS_APP}")),
+            crate::agents::FOLDERS_METHOD => Ok(crate::agents::folders_answer(self.roots.as_deref())),
+            m if m.starts_with("ui.") => Err(format!("`{m}` is not available headless; {}", self.needs_app())),
             other => Err(format!("unknown method `{other}`")),
         }
-    }
-
-    fn has_ui(&self) -> bool {
-        false
-    }
-
-    fn describe(&self) -> String {
-        "headless (in-process engine, no window)".into()
     }
 }
 
