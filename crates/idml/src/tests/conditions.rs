@@ -79,6 +79,29 @@ fn two_conditions_on_one_run_both_stay() {
 }
 
 #[test]
+fn explicit_empty_conditions_survive_idml_round_trip() {
+    assert_round_trip(&[]);
+}
+
+#[test]
+fn a_character_style_can_still_clear_its_parent_conditions_after_round_trip() {
+    let mut d = tagged(&["Draft"]);
+    let styles = std::sync::Arc::make_mut(&mut d.styles);
+    for (name, parent, conditions) in [("Conditional", None, vec!["Draft".into()]), ("Always visible", Some("Conditional".into()), vec![])] {
+        styles.character.push(designcraft_doc::CharacterStyle {
+            name: name.into(),
+            based_on: parent,
+            chars: designcraft_doc::CharAttrs { conditions: Some(conditions), ..Default::default() },
+            shortcut: String::new(),
+        });
+    }
+    let back = import_idml(&export_idml(&d)).unwrap();
+    let style = back.styles.character.iter().find(|style| style.name == "Always visible").unwrap();
+    assert_eq!(style.based_on.as_deref(), Some("Conditional"));
+    assert_eq!(style.chars.conditions, Some(Vec::new()));
+}
+
+#[test]
 fn condition_names_with_escaped_and_non_ascii_characters_stay_on_their_text() {
     assert_round_trip(&["50% off", "Note: web", "Überprüfung läuft", "版 一\u{3000}二", "tab\there", "no\u{a0}break"]);
 }
