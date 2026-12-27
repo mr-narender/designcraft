@@ -241,9 +241,16 @@ fn ruler_units_menu(app: &mut DesignApp, ui: &mut egui::Ui, which: RulerMenu, cu
     }
 }
 
+/// A ruler label: whole numbers print bare, anything else keeps up to five decimals (enough for 1/32 in, the finest inch major tick at the
+/// 40x zoom limit) with trailing zeros trimmed, so neighbouring ticks never round to the same label.
 pub(crate) fn fmt_tick(v: f64) -> String {
     let r = v.round();
-    if (v - r).abs() < 1e-6 { format!("{}", r as i64) } else { format!("{v:.1}") }
+    if (v - r).abs() < 1e-6 {
+        return format!("{}", r as i64);
+    }
+    let s = format!("{v:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".to_owned() } else { s.to_owned() }
 }
 
 /// One device pixel, the width InDesign uses for guides and frame edges.
