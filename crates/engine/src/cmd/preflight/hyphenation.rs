@@ -13,7 +13,7 @@ use super::Issue;
 use crate::preflight_profile::Rule;
 
 /// By language without patterns: the words found unhyphenated, one for each frame that shows some,
-/// until one is certain to be reported. Keyed so that "Russian" and "ru" are one language.
+/// until one is certain to be reported. Keyed so that "Swedish" and "sv" are one language.
 pub(super) type Found = BTreeMap<String, Vec<Unhyphenated>>;
 
 #[derive(Debug)]
@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn one_language_under_two_spellings_is_reported_once() {
-        for pair in [["Russian", "ru"], ["Klingon", "klingon"]] {
+        for pair in [["Swedish", "sv"], ["Klingon", "klingon"]] {
             let found = warnings(&[(pair[0], GERMAN), (pair[1], GERMAN)], true);
             assert_eq!(found.len(), 1, "{pair:?}: {found:?}");
         }
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn text_with_patterns_or_no_language_is_silent() {
-        for language in ["German: 2006 Reform", "English: USA", "$ID/[No Language]"] {
+        for language in ["German: 2006 Reform", "English: USA", "Russian", "ru", "$ID/[No Language]"] {
             assert!(warnings(&[(language, GERMAN)], true).is_empty(), "{language}");
         }
     }
